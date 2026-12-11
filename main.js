@@ -1,3 +1,4 @@
+const HOME_PAGE_URL = window.MICRO_MOTION_HOME || "success.html";
 const canvas = document.getElementById("GAMECanvas");
 const ctx = canvas.getContext("2d");
 const statusEl = document.getElementById("status");
@@ -126,6 +127,12 @@ function completeAttempt() {
   updateMetrics(evaluation);
   state.movements = [];
   state.elapsed = 0;
+
+  if (evaluation.pass) {
+    setTimeout(() => {
+      window.location.href = HOME_PAGE_URL;
+    }, 800);
+  }
 }
 
 function renderScene() {
@@ -208,15 +215,19 @@ function evaluateMovements(movements) {
   const directionNoise = directionNoiseRatio(movements);
   const pauses = idlePauses(movements);
   const sampleCount = movements.length;
+  const stopCount = countStops(movements);
+  const jerkiness = jerkScore(movements);
 
-  const passVariance = variance > 0.01;
-  const passCv = velocityCv > 0.25;
-  const passDirection = directionNoise > 0.08;
-  const passChaos = passVariance || passCv || passDirection;
-  const passJitter = jitterRatio > 0.1;
+  const passVariance = variance > 0.012;
+  const passCv = velocityCv > 0.3;
+  const passDirection = directionNoise > 0.1;
   const passPauses = pauses >= 2;
   const passSamples = sampleCount > 70;
-  const pass = passChaos && passJitter && passPauses && passSamples;
+  const passStopCount = stopCount >= 2;
+  const passJerkiness = jerkiness > 0.15;
+  const passChaos = passVariance || passCv || passDirection;
+  const passJitter = jitterRatio > 0.12;
+  const pass = passChaos && passJitter && passPauses && passSamples && passStopCount && passJerkiness;
 
   return {
     pass,
@@ -227,9 +238,21 @@ function evaluateMovements(movements) {
     jitterCount,
     jitterRatio,
     directionNoise,
+    stopCount,
+    jerkiness,
     pauses,
     samples: sampleCount,
-    requirements: { passVariance, passCv, passDirection, passChaos, passJitter, passPauses, passSamples }
+    requirements: {
+      passVariance,
+      passCv,
+      passDirection,
+      passChaos,
+      passJitter,
+      passPauses,
+      passSamples,
+      passStopCount,
+      passJerkiness
+    }
   };
 }
 
@@ -302,10 +325,56 @@ function directionNoiseRatio(movements) {
   return comparisons ? noisy / comparisons : 0;
 }
 
+function countStops(movements) {
+  let stops = 0;
+  let duration = 0;
+  for (let i = 1; i < movements.length; i++) {
+    const dx = movements[i].x - movements[i - 1].x;
+    const dy = movements[i].y - movements[i - 1].y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < 0.5) {
+      duration += movements[i].dt;
+      if (duration > 120) {
+        stops++;
+        duration = 0;
+      }
+    } else {
+      duration = 0;
+    }
+  }
+  return stops;
+}
+
+function jerkScore(movements) {
+  if (movements.length < 4) return 0;
+  let spikes = 0;
+  let comparisons = 0;
+  for (let i = 2; i < movements.length; i++) {
+    const v1 = {
+      x: movements[i - 1].x - movements[i - 2].x,
+      y: movements[i - 1].y - movements[i - 2].y
+    };
+    const v2 = {
+      x: movements[i].x - movements[i - 1].x,
+      y: movements[i].y - movements[i - 1].y
+    };
+    const dt1 = Math.max(movements[i - 1].dt, 0.1);
+    const dt2 = Math.max(movements[i].dt, 0.1);
+    const aVec = {
+      x: v2.x / dt2 - v1.x / dt1,
+      y: v2.y / dt2 - v1.y / dt1
+    };
+    const aMag = Math.hypot(aVec.x, aVec.y);
+    if (aMag > 0.8) spikes++;
+    comparisons++;
+  }
+  return comparisons ? spikes / comparisons : 0;
+}
+
 function updateMetrics(result) {
   if (!result) {
     metricsEl.textContent =
-      "samples: --\nmean velocity: --\nvariance: --\nvelocity std / cv: --\ndirection noise: --\nchaos metric: --\njitter ratio: --\nidle pauses: --";
+      "samples: --\nmean velocity: --\nvariance: --\nvelocity std / cv: --\ndirection noise: --\nchaos metric: --\njitter ratio: --\nidle pauses: --\nstops: --\njerkiness: --";
     return;
   }
 
@@ -318,7 +387,9 @@ function updateMetrics(result) {
     `direction noise: ${(result.directionNoise * 100).toFixed(1)}% (${badge(result.requirements.passDirection)})`,
     `chaos metric: ${badge(result.requirements.passChaos)} (variance | cv | turns)`,
     `jitter ratio: ${(result.jitterRatio * 100).toFixed(1)}% (${badge(result.requirements.passJitter)})`,
-    `idle pauses: ${result.pauses} (${badge(result.requirements.passPauses)})`
+    `idle pauses: ${result.pauses} (${badge(result.requirements.passPauses)})`,
+    `stops: ${result.stopCount} (${badge(result.requirements.passStopCount)})`,
+    `jerkiness: ${(result.jerkiness * 100).toFixed(1)}% (${badge(result.requirements.passJerkiness)})`
   ].join("\n");
 }
 
@@ -363,18 +434,37 @@ function distanceToSegment(p, a, b) {
 
 function createPathPoints(width, height) {
   const paddingX = 70;
-  const paddingY = 60;
-  const segments = 12;
-  const stepX = (width - paddingX * 2) / segments;
-
+  const paddingY = 50;
+  const maxX = width - paddingX;
   let x = paddingX;
-  let y = height / 2 + randomRange(-30, 30);
+  let y = height / 2 + randomRange(-80, 80);
   const points = [{ x, y }];
 
-  for (let i = 0; i < segments; i++) {
-    x += stepX;
-    y = clamp(y + randomRange(-90, 90), paddingY, height - paddingY);
+  while (x < maxX - 20) {
+    const primaryStep = randomRange(70, 140);
+    x = Math.min(maxX, x + primaryStep);
+    const bigSwing = randomRange(-height * 0.45, height * 0.45);
+    y = clamp(y + bigSwing, paddingY, height - paddingY);
     points.push({ x, y });
+
+    const microTurns = Math.random() > 0.5 ? 2 : 1;
+    for (let i = 0; i < microTurns; i++) {
+      const microStep = randomRange(30, 90);
+      x = Math.min(maxX, x + microStep);
+      const microSwing = randomRange(-height * 0.35, height * 0.35);
+      y = clamp(y + microSwing, paddingY, height - paddingY);
+      points.push({ x, y });
+      if (x >= maxX - 10) break;
+    }
+  }
+
+  if (points[points.length - 1].x < maxX) {
+    points.push({
+      x: maxX,
+      y: clamp(y + randomRange(-60, 60), paddingY, height - paddingY)
+    });
+  } else {
+    points[points.length - 1].x = maxX;
   }
 
   return points;
